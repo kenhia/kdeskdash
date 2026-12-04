@@ -590,7 +590,8 @@ reason as the Claude hook (see "Windows: why the hook command names
 
 Managed hosts get this from k-homelab's `copilot-hooks` recipe (korg WI 2754),
 which installs from the store bundle. cleo installs it by hand (its recipe,
-`just deploy-publisher-cleo`, carries only `claude-pub.sh` and `VERSION`).
+`just deploy-publisher-cleo`, carries only `claude-pub.sh`, `codex-pub.sh` and
+their `VERSION` stamps).
 
 ## Smoke test
 
@@ -627,7 +628,8 @@ below, after the smoke test.
 **One writer, kai.** Codex limits are account-wide, so a second host adds
 freshness, not coverage. kai was chosen because cleo had no release path for
 this bundle at the time (korg WI 4651, closed by sprint 050's
-`deploy-publisher-cleo`, which still carries only `claude-pub.sh`).
+`deploy-publisher-cleo`). That recipe carries `codex-pub.sh` to cleo since
+sprint 052, but for the **hook** only; cleo runs no `poll` timer.
 
 ## Sources, measured on codex-cli 0.171.0
 
@@ -745,8 +747,52 @@ credential. Payloads are in `tests/fixtures/codex/hooks/`.
 - **Run time per event: 11–42 ms** against central (live run, both paths).
   Unreachable Redis: 1.52 s, which is `kdash-pub`'s own connect timeout.
   Worst case, a `SessionEnd` waiting out another event's lock *and* a dead
-  Redis: 2.6 s — inside the 3 s clamp. Measured on kai; cleo's Git Bash forks
-  are slower and are not measured.
+  Redis: 2.6 s — inside the 3 s clamp. Measured on kai; cleo is below.
+
+### cleo (Windows, Git Bash) — since sprint 052
+
+`just deploy-publisher-cleo` keeps `codex-pub.sh` and a `VERSION` stamp
+current in `C:\Users\kenhi\.codex\kdeskdash-pub\`, hash-verified the same way
+as the Claude files. **That directory is the opt-in**: where it is absent the
+recipe skips the Codex file and says so. It was created by hand on cleo in
+sprint 052. The writer is `C:\tools\bin\kdash-pub.exe`, which the script
+finds on its own (`/c/tools/bin/kdash-pub.exe`); its host segment is `cleo`,
+the same as `claude-pub.sh`'s.
+
+**`hooks.json` stays a hand edit**, and editing it voids the trust given in
+Codex's `/hooks`, so re-approve there afterwards. The command line, with forward
+slashes and an explicit `bash.exe` for the reason in "Windows: why the hook
+command names `bash.exe`":
+
+```
+C:/PROGRA~1/Git/bin/bash.exe C:/Users/kenhi/.codex/kdeskdash-pub/codex-pub.sh hook
+```
+
+Register it on `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+`PermissionRequest` and `Stop` with `async: true, timeout: 5`, and on
+`SessionEnd` with **no** `async` and `timeout: 3`, the same events and
+settings as on Linux. Add it beside any entries already there (ksitrep's), and
+don't replace them.
+
+**Measured on cleo, sprint 052.** Run under Git Bash from an ssh session, with
+synthetic payloads, three runs per event:
+
+| Case | Time |
+|---|---|
+| any event, Redis live | 0.8–1.2 s (the script's own forks ≈ 0.85 s) |
+| any event, Redis dead | 2.3–2.7 s (the 2 s send bound + forks) |
+| `SessionEnd`, Redis live | 0.87–1.03 s |
+| `SessionEnd`, another event holding the lock, Redis live | 1.8 s (was 4.2 s) |
+| `SessionEnd`, lock held **and** Redis dead | 3.4 s |
+
+That is about 25–50× kai's run time per event, all of it Git Bash `fork()`. The
+async events do not hold Codex up. `SessionEnd` fits the 3 s clamp in every
+case where its `DEL` could land. The one case over the clamp is the double
+fault, where Redis is down and the DEL fails whatever the budget. Even there the
+tombstone is written before the send, so a late event still cannot resurrect
+the key. The "was 4.2 s" figure is why the lock wait is now bounded by the
+clock (`KDD_LOCK_WAIT_MS`, 1 s). It used to be bounded by a try count, and on
+cleo each try costs about 165 ms.
 
 ### Two races, from `async`
 

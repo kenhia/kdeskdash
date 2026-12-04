@@ -257,7 +257,8 @@ poll_mode() {
 # CODEX_HOME, kdashdata sprint 031 and this repo's sprint 051):
 #
 #   SessionStart       awaiting — nothing has been asked yet; fires again on
-#                      resume. Never overrides a `working` already written.
+#                      resume. Once a turn is recorded it writes nothing at
+#                      all (not even host/cwd/ts): never overrides a status.
 #   UserPromptSubmit   working
 #   Stop               awaiting — a ROOT turn ended; Codex has the turn-end
 #                      event Copilot lacks, so a waiting session says so
@@ -321,9 +322,14 @@ KDD_TTL_S=7200
 KDD_HEARTBEAT_MIN_S=120
 KDD_HOOK_SEND_S=2
 KDD_TS_MAX=100000000000     # the schema's bound: 1e11 s, the year 5138
-KDD_LOCK_TRIES=20           # x 0.05 s: give up waiting after ~1 s, so a
-                            # SessionEnd behind a held lock AND a dead Redis
-                            # (kdash-pub connects for 1.5 s) still fits 3 s
+KDD_LOCK_WAIT_MS="${KDD_LOCK_WAIT_MS:-1000}"
+                            # give up waiting for another event's lock after
+                            # this long, by the CLOCK: a SessionEnd behind a
+                            # held lock AND a dead Redis (kdash-pub connects
+                            # for 1.5 s) still fits 3 s on Linux. A try count
+                            # did not: Git Bash forks make a retry ~165 ms on
+                            # cleo, so 20 tries were 3.3 s (sprint 052).
+KDD_LOCK_TRIES=20           # backstop only, for a bash with no EPOCHREALTIME
 KDD_LOCK_STALE_S=5          # a holder killed mid-write leaves its lock
 
 SESS_DIR="${STATE_DIR}/sessions"
@@ -378,7 +384,9 @@ cmd_sum() { jstr "$1" command | cksum | tr -cd '0-9 ' | cut -d' ' -f1; }
 
 LOCK_HELD=""
 lock_take() {
-  local d="${SESS_DIR}/$1.lock" i=0 m
+  local d="${SESS_DIR}/$1.lock" i=0 m until=""
+  # EPOCHREALTIME is a bash 5 builtin: the clock without a fork.
+  [ -n "${EPOCHREALTIME:-}" ] && until=$(( ${EPOCHREALTIME/[.,]/} + KDD_LOCK_WAIT_MS * 1000 ))
   while ! mkdir "$d" 2>/dev/null; do
     m=$(mtime "$d")
     if [ -n "$m" ] && [ $(( $(date +%s) - m )) -gt "$KDD_LOCK_STALE_S" ]; then
@@ -386,6 +394,7 @@ lock_take() {
     fi
     [ -d "$SESS_DIR" ] || return 1          # nowhere to lock: go unserialised
     i=$((i + 1)) ; [ "$i" -le "$KDD_LOCK_TRIES" ] || return 1
+    [ -z "$until" ] || [ "${EPOCHREALTIME/[.,]/}" -lt "$until" ] || return 1
     sleep 0.05
   done
   LOCK_HELD="$d"
@@ -484,6 +493,9 @@ hook_mode() {
       if [ -z "$marker" ] || [ "$marker" = start ] \
          || [ "$(jstr "$json" source)" = resume ]; then
         fields+=(status awaiting) ; printf 'start' > "${SESS_DIR}/${sid}.live" 2>/dev/null
+      else
+        return 0    # no status to add, and a status-less HSET on a key the
+                    # turn's own write failed to create is a hash readers reject
       fi
       ;;
     UserPromptSubmit|Resumed)

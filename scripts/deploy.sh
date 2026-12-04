@@ -267,9 +267,20 @@ case "$cmd" in
         # publish-publisher, so every release reaches it in the sprint that
         # cut it.
         #
-        # Only claude-pub.sh and VERSION: they are what cleo runs from the
-        # bundle. poll-hidden.vbs and the scheduled task are a one-time
-        # install (publisher/README.md) and are not in the bundle at all.
+        # Two install SETS, each a directory under the ssh home with the files
+        # cleo runs from the bundle, and each with its own VERSION stamp:
+        #
+        #   .claude\kdeskdash-pub   claude-pub.sh VERSION   required
+        #   .codex\kdeskdash-pub    codex-pub.sh  VERSION   optional (sprint 052,
+        #                                                   korg WI 5163 option a)
+        #
+        # A required set whose directory is absent is refused: its first
+        # install is by hand (publisher/README.md). An optional one is
+        # SKIPPED with a line saying so — a host without Codex is a legitimate
+        # host, not a broken install — and the run carries on. Neither creates
+        # its directory; that is the one-time hand step. poll-hidden.vbs, the
+        # scheduled task and every hooks.json are hand installs too, and none
+        # of them is in the bundle.
         #
         # The remote shell is PowerShell, which parses the whole ssh command
         # string, so no script text crosses that boundary as text: each one is
@@ -282,8 +293,6 @@ case "$cmd" in
         version=${2:-}
         dir=$(fetch_artifact "$version" kdeskdash-publisher)
         v=$(basename "$dir")
-        files=(claude-pub.sh VERSION)
-        rdir='.claude/kdeskdash-pub'                   # relative to the ssh home
         ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15)
 
         # pwsh <script>: run a PowerShell script on the target, encoded.
@@ -292,41 +301,57 @@ case "$cmd" in
             enc=$(printf '%s' "$1" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)
             ssh -n "${ssh_opts[@]}" "$target" "pwsh -NoProfile -NonInteractive -EncodedCommand $enc"
         }
-        # Prints "<sha256> <name>" per file, "- <name>" for an absent one.
-        # ASCII only: this text reaches Windows PowerShell's parser.
-        hash_ps="\$ErrorActionPreference = 'Stop'
-\$d = Join-Path \$env:USERPROFILE '.claude\\kdeskdash-pub'
-if (-not (Test-Path -LiteralPath \$d -PathType Container)) { Write-Output 'NO-DIR'; exit 3 }
+
+        # install_set <required:1|0> <dir under home, forward slashes> <file>...
+        install_set() {
+            local required=$1 rdir=$2; shift 2
+            local files=("$@") wdir
+            wdir=${rdir//\//\\}
+            # Prints "<sha256> <name>" per file, "- <name>" for an absent one,
+            # or the single line NO-DIR. ASCII only: this text reaches Windows
+            # PowerShell's parser. The answer is in the OUTPUT, never an exit
+            # code: cleo's ssh shell is PowerShell, and it collapses any
+            # non-zero exit of the inner pwsh to 1 (measured, sprint 052), so a
+            # distinct code for "no directory" never arrives.
+            local hash_ps="\$ErrorActionPreference = 'Stop'
+\$d = Join-Path \$env:USERPROFILE '$wdir'
+if (-not (Test-Path -LiteralPath \$d -PathType Container)) { Write-Output 'NO-DIR'; exit 0 }
 foreach (\$n in @($(printf "'%s'," "${files[@]}" | sed 's/,$//'))) {
   \$p = Join-Path \$d \$n
   if (Test-Path -LiteralPath \$p) { Write-Output ((Get-FileHash -Algorithm SHA256 -LiteralPath \$p).Hash.ToLower() + ' ' + \$n) }
   else { Write-Output ('- ' + \$n) }
 }"
-        want=$(cd "$dir" && sha256sum "${files[@]}" | awk '{print $1" "$2}')
+            local want have out rc f
+            want=$(cd "$dir" && sha256sum "${files[@]}" | awk '{print $1" "$2}')
 
-        rc=0
-        have=$(pwsh_run "$hash_ps" | tr -d '\r') || rc=$?
-        case $rc in
-            0) ;;
-            3) die "$target has no ~/$rdir — the first install is by hand (publisher/README.md, Windows); this only keeps it current" ;;
-            *) die "could not read $target's installed publisher (ssh/pwsh exit $rc) — is it awake? Nothing was changed." ;;
-        esac
-        if [ "$have" = "$want" ]; then
-            echo "$target already runs kdeskdash-publisher $v (hashes match) — nothing to install"
-            exit 0
-        fi
+            rc=0
+            have=$(pwsh_run "$hash_ps" | tr -d '\r') || rc=$?
+            [ "$rc" = 0 ] || die "could not read $target's ~/$rdir (ssh/pwsh exit $rc) — is it awake? Nothing more was changed."
+            case $have in
+                NO-DIR)
+                   if [ "$required" = 1 ]; then
+                       die "$target has no ~/$rdir — the first install is by hand (publisher/README.md, Windows); this only keeps it current"
+                   fi
+                   echo "$target has no ~/$rdir — skipped ${files[*]} (create the directory to opt in; publisher/README.md)"
+                   return 0 ;;
+            esac
+            if [ "$have" = "$want" ]; then
+                echo "$target:~/$rdir already holds kdeskdash-publisher $v (hashes match) — nothing to install"
+                return 0
+            fi
 
-        # Stage beside the target, so the swap is a rename in one directory.
-        for f in "${files[@]}"; do
-            scp -q "${ssh_opts[@]}" "$dir/$f" "$target:$rdir/$f.new"
-        done
+            # Stage beside the target, so the swap is a rename in one directory.
+            for f in "${files[@]}"; do
+                scp -q "${ssh_opts[@]}" "$dir/$f" "$target:$rdir/$f.new"
+            done
 
-        # Verify every staged file, then swap them in. A staged file that does
-        # not match is removed and nothing is swapped. The swap retries: a hook
-        # running the old script holds it open, and Windows refuses to replace
-        # an open file for the moment it takes the hook to finish.
-        swap_ps="\$ErrorActionPreference = 'Stop'
-\$d = Join-Path \$env:USERPROFILE '.claude\\kdeskdash-pub'
+            # Verify every staged file, then swap them in. A staged file that
+            # does not match is removed and nothing is swapped. The swap
+            # retries: a hook running the old script holds it open, and Windows
+            # refuses to replace an open file for the moment it takes the hook
+            # to finish.
+            local swap_ps="\$ErrorActionPreference = 'Stop'
+\$d = Join-Path \$env:USERPROFILE '$wdir'
 \$want = @{ $(cd "$dir" && sha256sum "${files[@]}" | awk '{printf "\x27%s\x27 = \x27%s\x27; ", $2, $1}') }
 foreach (\$n in \$want.Keys) {
   \$h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path \$d (\$n + '.new'))).Hash.ToLower()
@@ -341,17 +366,21 @@ foreach (\$n in \$want.Keys) {
     catch { if (\$i -ge 10) { Write-Output ('could not replace ' + \$n + ': ' + \$_); exit 5 }; Start-Sleep -Milliseconds 500 }
   }
 }"
-        rc=0
-        out=$(pwsh_run "$swap_ps" | tr -d '\r') || rc=$?
-        [ "$rc" = 0 ] || die "install on $target failed (exit $rc): $out"
+            rc=0
+            out=$(pwsh_run "$swap_ps" | tr -d '\r') || rc=$?
+            [ "$rc" = 0 ] || die "install into $target:~/$rdir failed (exit $rc): $out"
 
-        # Prove it landed, from the target's own reading of its files.
-        have=$(pwsh_run "$hash_ps" | tr -d '\r') || die "could not re-read $target after the install"
-        if [ "$have" != "$want" ]; then
-            printf 'expected:\n%s\nfound:\n%s\n' "$want" "$have" >&2
-            die "kdeskdash-publisher $v did NOT land on $target"
-        fi
-        echo "deployed kdeskdash-publisher $v to $target:~/$rdir (hashes verified on $target)"
+            # Prove it landed, from the target's own reading of its files.
+            have=$(pwsh_run "$hash_ps" | tr -d '\r') || die "could not re-read $target:~/$rdir after the install"
+            if [ "$have" != "$want" ]; then
+                printf 'expected:\n%s\nfound:\n%s\n' "$want" "$have" >&2
+                die "kdeskdash-publisher $v did NOT land in $target:~/$rdir"
+            fi
+            echo "deployed kdeskdash-publisher $v to $target:~/$rdir (hashes verified on $target)"
+        }
+
+        install_set 1 .claude/kdeskdash-pub claude-pub.sh VERSION
+        install_set 0 .codex/kdeskdash-pub  codex-pub.sh  VERSION
         ;;
 
     versions)
