@@ -127,3 +127,28 @@ against central (auth from `/etc/khomelab/secrets.env`, never printed).
 - **WI 5163**: whether `deploy-publisher-cleo` carries `codex-pub.sh`, and
   where. This needs Ken's decision. It installs on cleo, and cleo's
   `hooks.json` is edited by hand and re-approved in `/hooks`.
+
+## Deployed
+
+2026-12-03 19:18–19:21 PST, from the karc ship turn of leg `kdeskdash-08d5f5`
+on kai, after PR #61 squash-merged as `70e4e24`. The overseer's clearance
+(korg:5158 comment 5304) ruled each `.sprint-deploy` step.
+
+- **`deploy-panels`** (skill), run per the ruling. `just publish` cut
+  `kdeskdash 0.28.0-70e4e24`. It is a new panel version only because
+  `CMakeLists.txt` gained the ctest, and the binary is functionally unchanged.
+  `just deploy` installed it on **rpidash2** and **rpidash3**. `just versions`
+  reports both boards as `kdeskdash 0.28.0-70e4e24`, both units are `active`,
+  and `kddss` saved a frame from each
+  (`deploy-0.28.0-70e4e24-rpidash{2,3}.png`).
+- **`recipe: publish-publisher`**, run per the ruling. It published
+  `kdeskdash-publisher 2.8.0-70e4e24` and moved `latest` to it. The store's
+  `codex-pub.sh` has sha256 `d05d2684…77f1c6`, the same as merged `main`.
+  Those are the bytes the pre-merge live probe ran against central.
+- **`recipe: deploy-publisher-cleo`** was **deliberately skipped**, per the
+  ruling. How cleo gets this script is WI 5163, and that is Ken's choice. cleo
+  stays on publisher 2.7.1-d0e2b34, which has no `hook` mode.
+- **No install on kai or kubs0**, and no `hooks.json` was edited anywhere.
+  Nothing writes `codex:session:*` until a host registers the hook through
+  ksitrep's installer (korg:5159) and the k-homelab host installs. The first
+  live record from a real session is WI 5054's trigger.
