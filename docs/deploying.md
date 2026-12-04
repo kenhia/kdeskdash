@@ -270,6 +270,12 @@ only after its own refresh (sprint 050, korg WI 4793). An interactive `claude
 auth login` used to leave the breadcrumb claiming an expired token forever. Not
 an install change.
 
+**2.8.0** adds `codex-pub.sh hook`, the writer of kdashdata CD-34's
+`codex:session:*` (sprint 051, korg WI 5156). Nothing runs it until a host's
+`~/.codex/hooks.json` registers it — ksitrep's installer composes that file,
+and the host installs follow — so for every host it is not an install change
+on its own. `poll` is unchanged.
+
 **The version is not the dashboard's.** The publisher changes on its own clock,
 so its version is `<publisher/VERSION>-<short sha of the last commit touching
 the payload>` (e.g. `1.0.0-47f7c49`). Scoping the sha to the payload files —

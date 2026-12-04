@@ -444,5 +444,12 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME test_publisher_codex
                  COMMAND ${BASH_EXECUTABLE}
                          ${CMAKE_SOURCE_DIR}/publisher/tests/codex-batch-shape.sh)
+        # codex-pub.sh hook (sprint 051, korg WI 5156): codex:session:* from
+        # REAL Codex hook payloads — the subagent that shares its parent's
+        # session_id, the PermissionRequest/answer pair, the late Stop that
+        # must not resurrect a deleted key.
+        add_test(NAME test_publisher_codex_hook
+                 COMMAND ${BASH_EXECUTABLE}
+                         ${CMAKE_SOURCE_DIR}/publisher/tests/codex-hook-shape.sh)
     endif()
 endif()

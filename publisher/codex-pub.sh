@@ -1,15 +1,21 @@
 #!/bin/bash
-# codex-pub.sh — kdeskdash Codex usage-limits publisher.
+# codex-pub.sh — kdeskdash Codex publisher: usage limits and live sessions.
 #
-# The sibling of claude-pub.sh's `poll` mode, not a fork of it: same transport
-# (`kdash-pub` at its fleet-installed absolute path, batch mode), same
-# observation-time guard, same fire-and-forget posture. What differs is the
-# source and the contract.
+# The sibling of claude-pub.sh, not a fork of it: same transport (`kdash-pub`
+# at its fleet-installed absolute path, batch mode), same fire-and-forget
+# posture. Two modes, two contracts:
 #
-# Contract: kdashdata contracts/schemas/codex-limits.schema.json (CD-33).
-#   codex:limits   HASH, no TTL, on KDASH_CENTRAL_REDIS (the registry's row).
+#   poll   kdashdata CD-33, contracts/schemas/codex-limits.schema.json
+#          codex:limits              HASH, no TTL, on KDASH_CENTRAL_REDIS
+#   hook   kdashdata CD-34, contracts/schemas/codex-session.schema.json
+#          codex:session:<host>:<sid> HASH, TTL 7200 s, on KDASH_CLAUDE_REDIS
+#          (the registry's row: all three session families on one handle)
 #
 # Usage:  codex-pub.sh poll        no stdin; one observation, one HSET
+#         codex-pub.sh hook        stdin = one Codex hook payload (see the
+#                                  "hook mode" section below)
+#
+# ======================== poll mode ========================
 #
 # Limits are account-wide, so ONE host runs this (kai, sprint 049). More
 # writers would add freshness, not coverage — and the guard below means a
@@ -61,12 +67,19 @@ STATE_DIR="${KDD_STATE_DIR:-${HOME}/.codex/kdeskdash-pub/state}"
 CODEX_DIR="${CODEX_HOME:-${HOME}/.codex}"
 
 # ---------- tiny JSON helpers (flat fields on a single-line document) ----------
-
+#
+# FIRST match, minimally unescaped — ghcp-pub.sh's reasoning, and it matters
+# more here: a hook payload's tail is cargo (`prompt`, `tool_input`,
+# `last_assistant_message`), every field this script reads is top-level and
+# comes first, and a quote inside a string value is escaped, so `"cwd":` in a
+# prompt can never match. Unescaping turns a Windows cwd's `D:\\src` back into
+# `D:\src`.
 jstr() {
   printf '%s' "$1" \
     | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]|\\\\.)*\"" \
     | head -n1 \
-    | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//'
+    | sed -e 's/^[^:]*:[[:space:]]*"//' -e 's/"$//' \
+          -e 's/\\"/"/g' -e 's/\\\\/\\/g' -e 's/\\\//\//g'
 }
 
 jnum() {
@@ -232,7 +245,269 @@ poll_mode() {
     --stem "$KDD_STEM" --best-effort batch >/dev/null 2>&1
 }
 
+# ======================== hook mode ========================
+#
+# One Codex hook payload on stdin -> one write to codex:session:<host>:<sid>.
+# The event name is IN the payload (`hook_event_name`), as Claude Code's is
+# and Copilot's is not, so one hooks.json command line serves every event:
+#
+#   /home/ken/.codex/kdeskdash-pub/codex-pub.sh hook
+#
+# What each event writes (CD-34, measured on codex-cli 0.173.0 in a scratch
+# CODEX_HOME, kdashdata sprint 031 and this repo's sprint 051):
+#
+#   SessionStart       awaiting — nothing has been asked yet; fires again on
+#                      resume. Never overrides a `working` already written.
+#   UserPromptSubmit   working
+#   Stop               awaiting — a ROOT turn ended; Codex has the turn-end
+#                      event Copilot lacks, so a waiting session says so
+#   PreToolUse /       ts only, throttled to one write per 2 min, so a long
+#     PostToolUse      turn never greys on the panel
+#   SessionEnd         DEL, synchronously inside Codex's 3 s clamp
+#   PermissionRequest  blocked — measured firing in sprint 051 (codex-cli
+#                      0.173.0, interactive TUI, `-a on-request`, a scratch
+#                      CODEX_HOME whose model provider was a local stub): it
+#                      fires after PreToolUse and BEFORE the approval prompt,
+#                      the turn holds there, and approving resumes it with a
+#                      PostToolUse for the same command. That PostToolUse
+#                      writes `working` again; Stop and the next prompt clear
+#                      it too. Denying (`n` or Esc) ABORTS the turn and fires
+#                      nothing at all — no PostToolUse, no Stop — so a refused
+#                      session keeps reading `blocked` until its next prompt,
+#                      and ages on the reader's ladder like any other record.
+#                      `codex exec` never asks, so never fires it.
+#   anything else      nothing (SubagentStart/Stop, Pre/PostCompact, …)
+#
+# No payload carries a timestamp, so `ts` is this script's clock. `started_ts`
+# is the UUIDv7 session id's millisecond prefix / 1000 — it survives resume and
+# needs no state file. `model` is Codex's id, verbatim. No `title`: Codex has
+# none, and a synthesised one would be indistinguishable from a real one.
+#
+# SUBAGENT TURNS ARE NOT THE SESSION. A payload carrying `agent_id` or
+# `agent_transcript_path`, or whose `root_turn_id` differs from its `turn_id`,
+# is a spawned worker's and is dropped — its Stop must not flip the parent to
+# `awaiting`. A Stop is also checked against the rollout tail, the second test
+# ksitrep's Codex hook applies (korg:4797 comment 4908: a guardian-review
+# thread's turns carry root_turn_id != turn_id there, not in the payload).
+#
+# TWO RACES, both a consequence of hooks being declared `async`, so that a
+# dead Redis can never hold up a turn. Codex does not wait for an async hook,
+# so two events of one session can be in flight together:
+#
+#   * SessionStart vs the first prompt. `codex exec` fires them milliseconds
+#     apart; an `awaiting` landing after the `working` would show a busy
+#     session as waiting until its turn ends. So status writes are serialised
+#     per session (a mkdir lock), and SessionStart writes no status once a
+#     turn has been recorded.
+#   * A late event vs SessionEnd. A Stop finishing after the DEL would recreate
+#     the key and leave a ghost row for the 2 h TTL. SessionEnd leaves a
+#     tombstone, and every later event for that session is dropped — except a
+#     SessionStart whose `source` is `resume`, which is the session coming back.
+#
+# Tool events never write a record that does not already exist on this host's
+# say-so (the `.live` marker): a ts-only HSET on a missing key creates a hash
+# with no `status`, which CD-34's readers reject outright.
+#
+# Sends are SYNCHRONOUS, bounded at KDD_HOOK_SEND_S. Codex does not wait on
+# an async hook anyway, and SessionEnd's is the one it does wait on (3 s).
+# A backgrounded sender would be cut off by `codex exec` exiting, which
+# cancels a background hook.
+#
+# stdout is `{}`: the reply Codex reads from a hook, and the one measured
+# harmless on every event (kdashdata sprint 031's probe, ksitrep's hook).
+
+KDD_SESSION_STEM="${KDD_SESSION_STEM:-KDASH_CLAUDE_REDIS}"
+KDD_TTL_S=7200
+KDD_HEARTBEAT_MIN_S=120
+KDD_HOOK_SEND_S=2
+KDD_TS_MAX=100000000000     # the schema's bound: 1e11 s, the year 5138
+KDD_LOCK_TRIES=20           # x 0.05 s: give up waiting after ~1 s, so a
+                            # SessionEnd behind a held lock AND a dead Redis
+                            # (kdash-pub connects for 1.5 s) still fits 3 s
+KDD_LOCK_STALE_S=5          # a holder killed mid-write leaves its lock
+
+SESS_DIR="${STATE_DIR}/sessions"
+
+BATCH=""
+cmd() {
+  local a first=1
+  for a in "$@"; do
+    a="${a//[$'\t\r\n']/}"   # the batch format's only delimiters
+    if [ "$first" = 1 ]; then BATCH+="$a" ; first=0 ; else BATCH+=$'\t'"$a" ; fi
+  done
+  BATCH+=$'\n'
+}
+
+send() {
+  [ -n "$BATCH" ] || return 0
+  if [ -z "$KDD_PUB_BIN" ]; then
+    crumb no-kdash-pub "no kdash-pub at /usr/local/bin or /c/tools/bin"
+    BATCH="" ; return 0
+  fi
+  printf '%s' "$BATCH" | bounded "$KDD_HOOK_SEND_S" "$KDD_PUB_BIN" \
+    --app kdeskdash --stem "$KDD_SESSION_STEM" --best-effort batch >/dev/null 2>&1
+  BATCH=""
+}
+
+project_of() {
+  local p="$1"
+  p="${p%[/\\]}"
+  p="${p##*[/\\]}"
+  printf '%s' "${p:-?}"
+}
+
+# started_of <uuidv7>: unix seconds from the id's 48-bit millisecond prefix,
+# or nothing for an id that is not a v7 UUID (the field is then omitted, never
+# guessed).
+started_of() {
+  local id="$1" ms
+  case "$id" in
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-7*) ;;
+    *) return 0 ;;
+  esac
+  ms=$(( 16#${id:0:8}${id:9:4} ))
+  ms=$(( ms / 1000 ))
+  [ "$ms" -gt 0 ] && [ "$ms" -le "$KDD_TS_MAX" ] && printf '%s' "$ms"
+}
+
+# cmd_sum <payload>: a short digest of tool_input.command — the first
+# "command" in a tool payload, since no top-level field carries that name.
+# PermissionRequest's tool_input adds a `description` that PostToolUse's
+# lacks (measured), so the command alone is what the two share.
+cmd_sum() { jstr "$1" command | cksum | tr -cd '0-9 ' | cut -d' ' -f1; }
+
+LOCK_HELD=""
+lock_take() {
+  local d="${SESS_DIR}/$1.lock" i=0 m
+  while ! mkdir "$d" 2>/dev/null; do
+    m=$(mtime "$d")
+    if [ -n "$m" ] && [ $(( $(date +%s) - m )) -gt "$KDD_LOCK_STALE_S" ]; then
+      rmdir "$d" 2>/dev/null ; continue
+    fi
+    [ -d "$SESS_DIR" ] || return 1          # nowhere to lock: go unserialised
+    i=$((i + 1)) ; [ "$i" -le "$KDD_LOCK_TRIES" ] || return 1
+    sleep 0.05
+  done
+  LOCK_HELD="$d"
+}
+lock_drop() { [ -n "$LOCK_HELD" ] && rmdir "$LOCK_HELD" 2>/dev/null ; LOCK_HELD="" ; }
+
+# is_subagent <payload>: the payload test, and for Stop the rollout test.
+is_subagent() {
+  local json="$1" turn root tp line
+  [ -n "$(jstr "$json" agent_id)" ] && return 0
+  [ -n "$(jstr "$json" agent_transcript_path)" ] && return 0
+  turn=$(jstr "$json" turn_id) ; root=$(jstr "$json" root_turn_id)
+  [ -n "$root" ] && [ -n "$turn" ] && [ "$root" != "$turn" ] && return 0
+  [ "$(jstr "$json" hook_event_name)" = Stop ] && [ -n "$turn" ] || return 1
+  tp=$(jstr "$json" transcript_path)
+  [ -n "$tp" ] && [ -f "$tp" ] || return 1     # still flushing: treat as root
+  line=$(tail -c 262144 "$tp" 2>/dev/null | grep -F "\"turn_id\":\"$turn\"" \
+           | grep -o '"root_turn_id":"[^"]*"' | head -n1)
+  root="${line#*:\"}" ; root="${root%\"}"
+  [ -n "$root" ] && [ "$root" != "$turn" ]
+}
+
+hook_mode() {
+  local json event raw sid key cwd project model started marker
+  json=$(cat)
+  printf '{}\n'
+  event=$(jstr "$json" hook_event_name)
+  raw=$(jstr "$json" session_id)
+  sid=$(token "$raw")
+  [ -n "$event" ] && [ -n "$sid" ] || return 0
+  key="codex:session:${HOST}:${sid}"
+  mkdir -p "$SESS_DIR" 2>/dev/null
+
+  case "$event" in
+    SessionStart|UserPromptSubmit|Stop|SessionEnd|PreToolUse|PostToolUse) ;;
+    PermissionRequest) ;;
+    *) return 0 ;;
+  esac
+  is_subagent "$json" && return 0
+
+  # Keepalive fast path: the hottest event, and it pays for only what it needs.
+  # The one tool event that is NOT a keepalive is the PostToolUse of the
+  # command a PermissionRequest blocked on: that is the answer resuming the
+  # turn, and it falls through to the status write below.
+  case "$event" in
+    PreToolUse|PostToolUse)
+      [ -f "${SESS_DIR}/${sid}.live" ] && [ ! -f "${SESS_DIR}/${sid}.end" ] || return 0
+      if [ "$event" = PostToolUse ] \
+         && [ "$(cat "${SESS_DIR}/${sid}.live" 2>/dev/null)" = "blocked $(cmd_sum "$json")" ]; then
+        event=Resumed
+      fi
+    ;;
+  esac
+  case "$event" in
+    PreToolUse|PostToolUse)
+      local hb
+      hb=$(cat "${SESS_DIR}/${sid}.hb" 2>/dev/null | tr -cd '0-9')
+      [ -n "$hb" ] && [ $((NOW - hb)) -lt "$KDD_HEARTBEAT_MIN_S" ] && return 0
+      printf '%s' "$NOW" > "${SESS_DIR}/${sid}.hb" 2>/dev/null
+      cmd hset "$key" ts "$NOW"
+      cmd expire "$key" "$KDD_TTL_S"   # the TTL is on the hash: re-arm it
+      send
+      return 0
+      ;;
+  esac
+
+  lock_take "$sid"
+  trap lock_drop EXIT
+
+  if [ "$event" = SessionEnd ]; then
+    : > "${SESS_DIR}/${sid}.end" 2>/dev/null
+    rm -f "${SESS_DIR}/${sid}.live" "${SESS_DIR}/${sid}.hb" 2>/dev/null
+    cmd del "$key"
+    send
+    lock_drop
+    find "$SESS_DIR" -type f -mtime +2 -delete 2>/dev/null
+    return 0
+  fi
+
+  if [ -f "${SESS_DIR}/${sid}.end" ]; then
+    [ "$event" = SessionStart ] && [ "$(jstr "$json" source)" = resume ] || return 0
+    rm -f "${SESS_DIR}/${sid}.end" 2>/dev/null
+  fi
+
+  cwd=$(jstr "$json" cwd)
+  project=$(project_of "$cwd")
+  model=$(jstr "$json" model)
+  started=$(started_of "$raw")
+  marker=$(cat "${SESS_DIR}/${sid}.live" 2>/dev/null)
+
+  local fields=(host "$HOST" project "$project" cwd "$cwd")
+  case "$event" in
+    SessionStart)
+      # A turn already recorded means the prompt won the race: keep its
+      # status. A resume is the session coming back, and always waits first.
+      if [ -z "$marker" ] || [ "$marker" = start ] \
+         || [ "$(jstr "$json" source)" = resume ]; then
+        fields+=(status awaiting) ; printf 'start' > "${SESS_DIR}/${sid}.live" 2>/dev/null
+      fi
+      ;;
+    UserPromptSubmit|Resumed)
+      fields+=(status working) ; printf 'turn' > "${SESS_DIR}/${sid}.live" 2>/dev/null ;;
+    PermissionRequest)
+      # Remember WHICH command is waiting: the payload has no tool_use_id
+      # (measured), and a parallel tool finishing must not read as the answer.
+      fields+=(status blocked)
+      printf 'blocked %s' "$(cmd_sum "$json")" > "${SESS_DIR}/${sid}.live" 2>/dev/null ;;
+    Stop)
+      fields+=(status awaiting) ; printf 'turn' > "${SESS_DIR}/${sid}.live" 2>/dev/null ;;
+  esac
+  fields+=(ts "$NOW")
+  [ -n "$started" ] && fields+=(started_ts "$started")
+  [ -n "$model" ] && fields+=(model "$model")
+  cmd hset "$key" "${fields[@]}"
+  cmd expire "$key" "$KDD_TTL_S"
+  send
+  lock_drop
+  return 0
+}
+
 case "$1" in
   poll) poll_mode ;;
+  hook) hook_mode ;;
 esac
 exit 0

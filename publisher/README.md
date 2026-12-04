@@ -34,8 +34,8 @@ above and below is about `claude-pub.sh`, the Claude Code feed. Its sibling
 `ghcp-pub.sh` does the same job for GitHub Copilot CLI sessions and has its
 own section near the end — read it before touching either, because the two
 feeds look identical and the Copilot one can say strictly less. The third,
-`codex-pub.sh` (since 2.7.0), publishes only Codex's usage limits and has the
-last section.
+`codex-pub.sh` (since 2.7.0), publishes Codex's usage limits (`poll`) and,
+since 2.8.0, its live sessions (`hook`); it has the last section.
 
 ## Install (per machine, once)
 
@@ -616,11 +616,13 @@ $P hget "ghcp:session:$(hostname -s):$SID" status
 and the row will read as live forever. An empty `hget` is an answer, not an
 error — it means the key (or the field) is absent.
 
-# Codex usage publisher (`codex-pub.sh`)
+# Codex publisher (`codex-pub.sh`)
 
-Writes `codex:limits` — kdashdata CD-33, a HASH with no TTL on
-`KDASH_CENTRAL_REDIS` beside `claude:limits` — with no Codex session running.
-One mode, `poll`. Sprint 049, korg WI 4939.
+Two modes. `poll` writes `codex:limits` — kdashdata CD-33, a HASH with no TTL
+on `KDASH_CENTRAL_REDIS` beside `claude:limits` — with no Codex session
+running (sprint 049, korg WI 4939). `hook` writes `codex:session:*` from
+Codex's own hook events (sprint 051, korg WI 5156) and has its own section
+below, after the smoke test.
 
 **One writer, kai.** Codex limits are account-wide, so a second host adds
 freshness, not coverage. kai was chosen because cleo had no release path for
@@ -688,4 +690,85 @@ publisher/codex-pub.sh poll
 for f in five_hour_none seven_day_pct seven_day_resets_at updated_at source plan_type; do
   printf '%s=%s\n' $f "$(kdash-pub --app kdeskdash --stem KDASH_CENTRAL_REDIS hget codex:limits $f)"
 done
+```
+
+## Session hook (`codex-pub.sh hook`, since 2.8.0)
+
+Writes `codex:session:<host>:<sid>` — kdashdata CD-34, `claude:session`'s field
+set, a HASH with a 2 h TTL on `KDASH_CLAUDE_REDIS` (the same `rpi53:6379` as
+`claude:session` and `ghcp:session`, read on one handle). One command line
+serves every event, because Codex puts `hook_event_name` in the payload:
+
+```
+/home/ken/.codex/kdeskdash-pub/codex-pub.sh hook
+```
+
+Register it in `~/.codex/hooks.json` on `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop` (all `async: true`,
+`timeout: 5`) and `SessionEnd` (**not** async, `timeout: 3` — Codex clamps it to
+3 s and waits for it, which is what lets the DEL land before exit). Composing
+that file with ksitrep's entries is ksitrep's installer's job, and the
+k-homelab host installs follow it; this repo writes no `hooks.json`.
+
+| Event | Writes |
+|---|---|
+| `SessionStart` | `awaiting` — unless a prompt's `working` already landed (see races) |
+| `UserPromptSubmit` | `working` |
+| `PreToolUse` / `PostToolUse` | `ts` only, at most once per 2 min, and only for a session this host has a status for |
+| `PermissionRequest` | `blocked` |
+| the approved command's `PostToolUse` | `working` |
+| `Stop` (root turn) | `awaiting` |
+| `SessionEnd` | `DEL` |
+| `SubagentStart`/`SubagentStop`, anything else | nothing |
+
+No payload carries a timestamp (`ts` is this script's clock) or a title (none
+is written). `started_ts` is the UUIDv7 session id's millisecond prefix ÷ 1000;
+`model` is Codex's id, verbatim.
+
+### Measured, codex-cli 0.173.0 on kai (sprint 051)
+
+All of it in a scratch `CODEX_HOME`, with no login: the model provider was a
+local stub Responses server, so turns completed and tools ran without any
+credential. Payloads are in `tests/fixtures/codex/hooks/`.
+
+- **A subagent shares its parent's `session_id`.** Its `UserPromptSubmit`
+  carries `agent_id`; its end is `SubagentStop` with `agent_transcript_path`.
+  Both are dropped, so a worker can never flip its parent's row. A Stop is also
+  checked against the rollout tail for `root_turn_id` ≠ `turn_id`.
+- **`PermissionRequest` fires** after `PreToolUse` and before the approval
+  prompt, in the interactive TUI under `-a on-request`; the turn holds there.
+  Approving resumes it with a `PostToolUse` for the same command (the payload
+  has no `tool_use_id`, so the script matches on the command). **Denying —
+  `n` or Esc — aborts the turn and fires nothing**, so a refused session reads
+  `blocked` until its next prompt, ageing on the reader's ladder. `codex exec`
+  never asks, so it never fires there.
+- **Run time per event: 11–42 ms** against central (live run, both paths).
+  Unreachable Redis: 1.52 s, which is `kdash-pub`'s own connect timeout.
+  Worst case, a `SessionEnd` waiting out another event's lock *and* a dead
+  Redis: 2.6 s — inside the 3 s clamp. Measured on kai; cleo's Git Bash forks
+  are slower and are not measured.
+
+### Two races, from `async`
+
+- **SessionStart vs the first prompt** — `codex exec` fires them milliseconds
+  apart. Status writes are serialised per session with a `mkdir` lock (≤ 1 s
+  wait; a lock older than 5 s is abandoned and taken), and `SessionStart`
+  writes no status once a turn is recorded — except on `source: resume`.
+- **A late event vs `SessionEnd`** — a Stop finishing after the DEL would
+  recreate the key as a ghost row for 2 h. `SessionEnd` leaves a tombstone,
+  and later events for that session are dropped until a resume.
+
+State lives in `~/.codex/kdeskdash-pub/state/sessions/` (`.live`, `.hb`, `.end`,
+swept after 2 days). Tests: `tests/codex-hook-shape.sh`, ctest
+`test_publisher_codex_hook`.
+
+### Smoke test
+
+```bash
+P='/usr/local/bin/kdash-pub --app kdeskdash --stem KDASH_CLAUDE_REDIS'
+codex   # start a session, send a prompt, note the session id from /status
+for f in status ts started_ts model project; do
+  printf '%s=%s\n' $f "$($P hget "codex:session:$(hostname -s):$SID" $f)"
+done
+# After it exits — SessionEnd DELs the key, so every field prints empty.
 ```
