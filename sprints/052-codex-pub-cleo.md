@@ -131,3 +131,26 @@ Then re-approve in Codex's `/hooks`.
 
 - **Re-pinning kai and kubs0 to 2.8.1 is k-homelab's**, and not done here. Both
   fixes are in `codex-pub.sh`, so the publisher version moves.
+
+## Deployed
+
+2026-12-04, about 13:40 PST, from merged `main` at `38a1161` (PR #62). This was
+the ship turn of karc leg `kdeskdash-931c28`, cleared by the overseer in
+korg:5178 comment 5324.
+
+- **`deploy-panels`** published `kdeskdash 0.28.0-38a1161`. `scripts/deploy.sh`
+  is part of the panel payload, so the version moved; the binary is
+  functionally unchanged. `just deploy` installed it on **rpidash2** and
+  **rpidash3**, and both reported reaching it. `just versions` shows both boards
+  on `kdeskdash 0.28.0-38a1161`, both units are `active`, and `kddss` saved a
+  frame from each.
+- **`recipe: publish-publisher`** published `kdeskdash-publisher 2.8.1-38a1161`,
+  and `latest` points to it.
+- **`recipe: deploy-publisher-cleo`** moved both of cleo's sets to
+  `2.8.1-38a1161`, hashes verified on cleo. A second run reported both sets
+  matching. As an extra check, cleo's `codex-pub.sh` sha256 (`742bd58e…`)
+  equals `main`'s.
+- **Not deployed:** kai and kubs0 still have their old `codex-pub.sh`.
+  Re-pinning them to 2.8.1 is k-homelab's install and needs Ken's OK; the
+  overseer is asking him. cleo's `hooks.json` is not edited yet. That is Ken's
+  hand step, and the sprint record above gives the exact line.
