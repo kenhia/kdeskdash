@@ -102,9 +102,17 @@ expect "SessionEnd: DEL and nothing else" "del $UK" "$(batch)"
 reset
 fire "$(line $U UserPromptSubmit)"
 fire "$(line $U SessionStart)"
-expect "SessionStart after a prompt: no status, so working stands" \
-  "hset $UK host testhost project kdashdata cwd $UCWD ts NOW started_ts 1796350474 model gpt-6.2-sol
-expire $UK 7200" "$(batch)"
+# It writes NOTHING, not a status-less HSET: if the prompt's own write failed
+# (Redis down for that one event), a host/cwd/ts-only HSET would create a hash
+# with no `status`, which CD-34's readers reject (sprint 051 review, korg:5158
+# comment 5304). The prompt's write already carries every field this would.
+expect "SessionStart after a prompt: writes nothing, so working stands" \
+  "" "$(batch)"
+stop_u=$(line tui-approve Stop | sed 's/01a23f05-d868-7f40-928a-dd0e8352f7c6/01a23ed4-f81e-72f2-a02c-fe0b29099d21/')
+fire "$stop_u"
+fire "$(line $U SessionStart)"
+expect "SessionStart after a finished turn: also nothing (awaiting stands)" \
+  "" "$(batch)"
 
 # ---- a late event after SessionEnd must not resurrect the key ----
 
@@ -226,6 +234,23 @@ fire "$(line $U SessionStart)"
 ts=$(grep -v '^ARGV' "$KDD_CAPTURE" | tr '\t' '\n' | grep -A1 -x ts | tail -n1)
 [ "$ts" -gt 0 ] && [ "$ts" -le 100000000000 ] && ok "ts is seconds, inside the schema's 1e11 bound" \
   || fail "ts bound" "ts=$ts"
+
+# ---- a held lock: the wait is bounded by the CLOCK, not by a try count ----
+#
+# Measured on cleo (sprint 052): Git Bash forks make each lock retry ~165 ms,
+# so 20 tries took 3.3 s and a SessionEnd behind a held lock took 4.2 s with
+# Redis UP — past Codex's 3 s clamp, so the DEL never landed. A 200 ms budget
+# must give up in well under the ~1 s that 20 x 0.05 s takes even on Linux,
+# and SessionEnd must still DEL (unserialised) when it does.
+
+reset
+mkdir -p "$KDD_STATE_DIR/sessions/01a23ed4-f81e-72f2-a02c-fe0b29099d21.lock"
+s0=${EPOCHREALTIME/[.,]/}
+OUT=$(printf '%s' "$(line $U SessionEnd)" | KDD_LOCK_WAIT_MS=200 timeout 10 "$script" hook 2>/dev/null)
+el=$(( (${EPOCHREALTIME/[.,]/} - s0) / 1000 ))
+[ "$el" -lt 700 ] && ok "held lock: SessionEnd gives up waiting on the clock (${el} ms < 700)" \
+  || fail "held lock: wait bounded by the clock" "took ${el} ms"
+expect "held lock: SessionEnd still DELs" "del $UK" "$(grep -v '^ARGV ' "$KDD_CAPTURE" 2>/dev/null | tr '\t' ' ')"
 
 # ---- no kdash-pub: nothing sent, a breadcrumb, still {} and exit 0 ----
 

@@ -310,12 +310,20 @@ deploy it installs **the published artifact**, fetched into
 `.deploy-cache/kdeskdash-publisher/<version>/` and checked against
 `SHA256SUMS`, never this checkout. What it does on cleo:
 
-- **Only `claude-pub.sh` and `VERSION`** go to
-  `C:\Users\kenhi\.claude\kdeskdash-pub\`. That is everything cleo runs from
-  the bundle. `poll-hidden.vbs` and the scheduled task are the one-time install
-  in `publisher/README.md` and are not in the bundle; a cleo with no install
-  directory is refused with a pointer there rather than half-installed.
-- **Hashes first.** If cleo's two files already match, it says so and exits 0 —
+- **Two install sets, each with its own `VERSION` stamp.** `claude-pub.sh`
+  goes to `C:\Users\kenhi\.claude\kdeskdash-pub\`, and since sprint 052
+  (korg WI 5163) `codex-pub.sh` goes to `C:\Users\kenhi\.codex\kdeskdash-pub\`.
+  That is everything cleo runs from the bundle. `poll-hidden.vbs`, the
+  scheduled task and every `hooks.json` are hand installs (`publisher/README.md`)
+  and are not in the bundle. A missing Claude directory is **refused**, with a
+  pointer there, rather than half-installed. A missing Codex directory is
+  **skipped** with a line saying so: a host without Codex is a legitimate host.
+  Neither directory is created by the recipe.
+- **The answer comes back as output, never as an exit code.** cleo's ssh shell is
+  PowerShell, and it turns any non-zero exit of the inner `pwsh` into 1
+  (measured in sprint 052). A distinct code for "no directory" therefore never
+  arrived, and the refusal above used to read as "is it awake?".
+- **Hashes first, per set.** If a set's files already match, it says so and moves on —
   which is what makes it safe to declare unconditionally, like the publish.
 - **Staged, checked, swapped, re-checked.** scp to `<name>.new`, PowerShell
   hashes the staged files against the artifact's sums (a mismatch deletes them

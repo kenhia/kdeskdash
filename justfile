@@ -62,7 +62,8 @@ published-publisher version="":
 
 # Install a published publisher bundle on cleo (default: the newest published).
 # cleo is the one feed host k-homelab does not manage (korg WI 4651), so this
-# recipe is how a publisher release reaches it; .sprint-deploy runs it after
+# recipe is how a publisher release reaches it (claude-pub.sh, and codex-pub.sh
+# where ~/.codex/kdeskdash-pub exists); .sprint-deploy runs it after
 # publish-publisher. Hash-verified on cleo before and after the swap; a cleo
 # already running that version is a no-op, a cleo that is asleep is a loud fail.
 deploy-publisher-cleo version="":
